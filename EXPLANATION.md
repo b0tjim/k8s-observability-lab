@@ -102,8 +102,14 @@ who knows Helm recognises them.
 release name.
 
 **Image tag default:** `image.tag` is empty, so the helper falls back to the
-chart's `appVersion`. Bumping the chart version therefore also picks the
-matching app image.
+chart's `appVersion`. The chart has two version numbers: `version` is the
+chart's own, and `appVersion` is the app it deploys. Bumping `appVersion` is
+what picks a new image.
+
+**Current limit:** `v0.1.0` of bakery-orders-api hasn't been tagged yet, so
+the default GHCR image doesn't exist and installing with the default values
+would end in `ImagePullBackOff`. `make install` works because it uses
+`values-kind.yaml` and the locally built image.
 
 ## Step 5: In-chart PostgreSQL (StatefulSet, Service, Secret)
 
@@ -175,9 +181,10 @@ happens in one place.
 **What:** `make lint` runs both commands; `values-kind.yaml` overrides the
 image to `bakery-orders-api:local` with `pullPolicy: Never`.
 
-**Why `pullPolicy: Never`?** The image only exists inside the kind node. With
-the default policy Kubernetes might try to pull it from Docker Hub and fail
-with `ErrImagePull`. `Never` makes it use the loaded copy or fail clearly.
+**Why `pullPolicy: Never`?** The image only exists inside the kind node. The
+chart's default, `IfNotPresent`, would also use the loaded copy. But if you
+forgot `make image`, it would look on Docker Hub and fail with a confusing
+`ErrImagePull`. `Never` fails with `ErrImageNeverPull`, which says what's wrong.
 
 **Why both lint and template?** `helm lint` checks chart structure;
 `helm template` actually renders every file, catching template errors that
@@ -287,8 +294,10 @@ panels, all built on the app's `http_requests_total` counter and
 | Error rate | 5xx / all requests | Is it failing users? |
 | Orders created | `increase` of `POST /orders` with status 201 | A business metric, not just a technical one |
 
-**Why these four?** They are the "golden signals" (traffic, latency, errors)
-plus one number a bakery owner actually cares about.
+**Why these four?** They cover three of the four "golden signals" (traffic,
+latency, errors) plus one number a bakery owner actually cares about. The
+fourth signal, saturation (how full CPU and memory are), isn't on this
+dashboard; kube-prometheus-stack ships its own pod CPU and memory dashboards.
 
 **Why `rate()` on counters?** A counter only goes up (and resets on
 restart). `rate()` turns it into per-second values and handles resets.
@@ -298,6 +307,11 @@ says "95% of requests were faster than this."
 
 **`clamp_min(..., 1e-9)`** in the error rate avoids dividing by zero when
 there is no traffic.
+
+**`or vector(0)`** in the error rate handles an app that has never failed. The
+5xx series doesn't exist until the first 5xx, so without this the panel said
+"No data" on a perfectly healthy app. That was a real bug in the first version,
+fixed later. The alert doesn't need it: no result simply means it doesn't fire.
 
 ## Step 15: Dashboard as a ConfigMap
 
@@ -428,3 +442,42 @@ easy to run the same cluster in CI.
 **"Does CI really deploy it?"** Yes. Every push builds the image, deploys to
 kind, creates and reads an order, installs Prometheus and Grafana, and
 asserts Prometheus reports the app as `up`.
+
+**"Why did your error panel say 'No data' when nothing was wrong?"** A labelled
+Prometheus counter has no series until that label combination first happens. With
+no 5xx yet, the top of the fraction was empty, and empty divided by anything is
+empty. Adding `or vector(0)` turns "never happened" into 0. "No data" should
+mean monitoring is broken, not that things are fine.
+
+**"Can you bill from the 'Orders created' panel?"** No, it's an estimate.
+`increase()` needs two samples, so it misses the first order after each restart
+(the counter first appears already at 1), and it extrapolates, so it can show
+fractions. The orders table in PostgreSQL is the source of truth.
+
+**"The database goes down. What does your lab show?"** `/health` only says the
+process is running; it doesn't query PostgreSQL. So the pod stays Ready, `up`
+stays 1, and BakeryOrdersApiDown does not fire. Order requests fail with 500s,
+so the 5xx alert is the one that catches it, if there is traffic. I'd add a
+separate readiness endpoint that checks the database, but keep liveness as it
+is: restarting the API can't fix a broken database.
+
+**"With three replicas, does Prometheus scrape all of them?"** Yes. The
+ServiceMonitor uses the Service to *find* the pods, then Prometheus scrapes each
+pod directly. Going through the Service's load balancing would hit a random pod
+each time. The queries use `sum`, so they add up across pods. One gap:
+BakeryOrdersApiDown would fire if any single pod is down, so with several
+replicas I'd split it into "one down" (warning) and "all down" (critical).
+
+**"You change `postgresql.password` and upgrade. What happens?"** The app
+breaks. The Secret changes, but PostgreSQL only reads `POSTGRES_PASSWORD` when it
+first creates its data directory, so the database keeps the old password. The
+running pods also keep their old environment variables, so nothing fails until
+the next restart, which makes it confusing. The fix is to run `ALTER USER` in
+PostgreSQL first, then update the Secret and restart the app. In a throwaway
+lab, recreating the cluster is simpler.
+
+**"Which parts aren't pinned?"** Helm, kubeconform and the monitoring chart are.
+The kind node image isn't, so CI gets whatever `helm/kind-action` defaults to
+(Kubernetes 1.35 in the December 2026 runs), while kubeconform checks against
+the 1.31 schemas. The real deploy covers the gap, but I'd pin both to the same
+version so an upgrade is a choice, not a surprise.
