@@ -8,7 +8,7 @@ Deploys [bakery-orders-api](https://github.com/b0tjim/bakery-orders-api) to a lo
 [kind](https://kind.sigs.k8s.io/) cluster with a Helm chart, then watches it with Prometheus + Grafana
 (kube-prometheus-stack).
 
-Built step by step; see [ROADMAP.md](ROADMAP.md) for the history.
+Built step by step; see [ROADMAP.md](ROADMAP.md) for the history and [EXPLANATION.md](EXPLANATION.md) for a walkthrough of the design decisions.
 
 ## Architecture
 
